@@ -2,7 +2,9 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <mpi.h>
 #include <rdma/fabric.h>
 #include <rdma/fi_cm.h>
@@ -12,6 +14,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef PRISM_HAVE_XPMEM
+#include <stdatomic.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <xpmem.h>
+#endif
 
 #define PRISM_ERROR -1
 #define PRISM_SUCCESS 0
@@ -44,10 +53,9 @@
 
 static size_t persistent_eager_max = PERSISTENT_EAGER_MAX;
 
-/* Setup remains on the application's MPI channel. All peers must use this
- * wire format; the marker also rejects old, direction-less setup records. */
-#define PERSISTENT_SETUP_WORDS 10
-#define PERSISTENT_SETUP_MAGIC UINT64_C(0x5052534953540002)
+/* Setup remains on the application's MPI channel. All peers use this format. */
+#define PERSISTENT_SETUP_WORDS 11
+#define PERSISTENT_SETUP_MAGIC UINT64_C(0x5052534953540004)
 
 /* Fit within verbs' 32-bit remote CQ data. Low nine bits address 512 requests.
  */
@@ -91,6 +99,25 @@ typedef struct persistent_setup_stream {
 	struct persistent_setup_stream *next;
 } persistent_setup_stream_t;
 
+#ifdef PRISM_HAVE_XPMEM
+enum { XPMEM_IDLE, XPMEM_READY, XPMEM_COMPLETE, XPMEM_FAILED };
+enum { HYBRID_SEND_READY = 1, HYBRID_RECV_READY = 2, HYBRID_NEXT = 4 };
+#define HYBRID_BOTH_READY (HYBRID_SEND_READY | HYBRID_RECV_READY)
+
+/* A sender's slot receives RTR. A receiver's slot receives completion.
+ * Keep signals for adjacent requests on separate cache lines. */
+typedef struct prism_xpmem_signal {
+	_Alignas(64) atomic_int value;
+	atomic_ullong hybrid_ready;
+	atomic_ullong hybrid_completed;
+} prism_xpmem_signal_t;
+
+typedef struct prism_xpmem_mapping {
+	void *address;
+	xpmem_apid_t apid;
+} prism_xpmem_mapping_t;
+#endif
+
 typedef struct mpiext_persistent_ctx {
 	struct fi_info *fi;
 	struct fid_fabric *fabric;
@@ -102,6 +129,16 @@ typedef struct mpiext_persistent_ctx {
 	int n_peers;
 	int my_world_rank;
 	int error;
+#ifdef PRISM_HAVE_XPMEM
+	prism_xpmem_signal_t *xpmem_control;
+	xpmem_segid_t xpmem_control_id;
+	prism_xpmem_mapping_t *xpmem_peers;
+	size_t page_size;
+	size_t control_size;
+	unsigned fabric_requests;
+	bool xpmem_hybrid;
+	struct persistent_request *hybrid_pending;
+#endif
 } mpiext_persistent_ctx_t;
 
 typedef struct persistent_request {
@@ -128,6 +165,19 @@ typedef struct persistent_request {
 	request_store_state_t req_state;
 	int error;
 	fi_addr_t peer_addr;
+	bool use_xpmem;
+#ifdef PRISM_HAVE_XPMEM
+	prism_xpmem_signal_t *xpmem_remote_signal;
+	prism_xpmem_signal_t *xpmem_local_signal;
+	xpmem_segid_t xpmem_data_id;
+	prism_xpmem_mapping_t xpmem_data;
+	void *xpmem_remote_buffer;
+	size_t xpmem_data_offset;
+	bool xpmem_active;
+	bool hybrid_active;
+	unsigned long long hybrid_generation;
+	struct persistent_request *hybrid_next;
+#endif
 	persistent_setup_stream_t *setup_stream;
 	uint64_t setup_sequence;
 	bool buffered;
@@ -154,6 +204,154 @@ static request_element_t *request_element_mpool = NULL;
 static persistent_setup_stream_t *setup_streams = NULL;
 static persistent_setup_block_t *setup_blocks = NULL;
 static persistent_setup_record_t *free_setup_records = NULL;
+
+#ifdef PRISM_HAVE_XPMEM
+static bool mpiext_persistent_xpmem_attach(prism_xpmem_mapping_t *mapping,
+					  xpmem_segid_t segment, size_t size) {
+	if (segment == -1) return false;
+	xpmem_apid_t apid = xpmem_get(segment, XPMEM_RDWR, XPMEM_PERMIT_MODE, NULL);
+	if (apid == -1) return false;
+	struct xpmem_addr addr = {.apid = apid, .offset = 0};
+	void *address = xpmem_attach(addr, size, NULL);
+	if (address == (void *)-1) {
+		xpmem_release(apid);
+		return false;
+	}
+	mapping->address = address;
+	mapping->apid = apid;
+	return true;
+}
+
+static void mpiext_persistent_xpmem_detach(prism_xpmem_mapping_t *mapping) {
+	if (!mapping->address) return;
+	xpmem_detach(mapping->address);
+	xpmem_release(mapping->apid);
+	mapping->address = NULL;
+}
+
+static void mpiext_persistent_xpmem_finalize(void) {
+	if (ctx.xpmem_peers) {
+		for (int i = 0; i < ctx.n_peers; ++i)
+			mpiext_persistent_xpmem_detach(&ctx.xpmem_peers[i]);
+		free(ctx.xpmem_peers);
+		ctx.xpmem_peers = NULL;
+	}
+	if (ctx.xpmem_control) {
+		if (ctx.xpmem_control_id != -1) xpmem_remove(ctx.xpmem_control_id);
+		munmap(ctx.xpmem_control, ctx.control_size);
+		ctx.xpmem_control = NULL;
+	}
+}
+
+static int mpiext_persistent_xpmem_init(void) {
+	MPI_Comm local;
+	int ret = PMPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED,
+	                               ctx.my_world_rank, MPI_INFO_NULL, &local);
+	if (ret != MPI_SUCCESS) return ret;
+	int local_size;
+	PMPI_Comm_size(local, &local_size);
+	if (local_size < 2) return PMPI_Comm_free(&local);
+
+	const char *enabled = getenv("PRISM_IB_XPMEM");
+	int usable = ATOMIC_INT_LOCK_FREE == 2 && (!enabled || strcmp(enabled, "0"));
+	long page_size = sysconf(_SC_PAGESIZE);
+	usable = usable && page_size > 0;
+	int all_usable;
+	ret = PMPI_Allreduce(&usable, &all_usable, 1, MPI_INT, MPI_MIN, local);
+	if (ret != MPI_SUCCESS || !all_usable) goto out;
+
+	ctx.page_size = (size_t)page_size;
+	size_t bytes = DEFAULT_REQUEST_STORE_SIZE * sizeof(*ctx.xpmem_control);
+	ctx.control_size = ((bytes - 1) / ctx.page_size + 1) * ctx.page_size;
+	ctx.xpmem_control_id = -1;
+	void *control = mmap(NULL, ctx.control_size, PROT_READ | PROT_WRITE,
+	                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (control != MAP_FAILED) {
+		ctx.xpmem_control = control;
+		for (uint32_t i = 0; i < DEFAULT_REQUEST_STORE_SIZE; ++i) {
+			atomic_init(&ctx.xpmem_control[i].value, XPMEM_IDLE);
+			atomic_init(&ctx.xpmem_control[i].hybrid_ready, 0);
+			atomic_init(&ctx.xpmem_control[i].hybrid_completed, 0);
+		}
+		ctx.xpmem_control_id = xpmem_make(control, ctx.control_size,
+		                                  XPMEM_PERMIT_MODE, (void *)(uintptr_t)0600);
+	}
+	int64_t local_info[2] = {ctx.my_world_rank, ctx.xpmem_control_id};
+	int64_t (*peer_info)[2] = calloc((size_t)local_size, sizeof(*peer_info));
+	ctx.xpmem_peers = calloc((size_t)ctx.n_peers, sizeof(*ctx.xpmem_peers));
+	usable = ctx.xpmem_control_id != -1 && peer_info && ctx.xpmem_peers;
+	ret = PMPI_Allreduce(&usable, &all_usable, 1, MPI_INT, MPI_MIN, local);
+	if (ret == MPI_SUCCESS && all_usable) {
+		ret = PMPI_Allgather(local_info, 2, MPI_INT64_T, peer_info, 2,
+		                     MPI_INT64_T, local);
+		if (ret == MPI_SUCCESS) {
+			for (int i = 0; i < local_size; ++i) {
+				int world_peer = (int)peer_info[i][0];
+				if (world_peer == ctx.my_world_rank) continue;
+				if (!mpiext_persistent_xpmem_attach(&ctx.xpmem_peers[world_peer],
+				                                    peer_info[i][1], ctx.control_size)) {
+					usable = 0;
+					break;
+				}
+			}
+			ret = PMPI_Allreduce(&usable, &all_usable, 1, MPI_INT, MPI_MIN, local);
+		}
+	}
+	free(peer_info);
+	if (ret == MPI_SUCCESS && all_usable) {
+		const char *protocol = getenv("PRISM_IB_XPMEM_PROTOCOL");
+		int hybrid = ATOMIC_LLONG_LOCK_FREE == 2 && protocol &&
+		             strcmp(protocol, "hybrid") == 0;
+		int all_hybrid;
+		ret = PMPI_Allreduce(&hybrid, &all_hybrid, 1, MPI_INT, MPI_MIN, local);
+		ctx.xpmem_hybrid = ret == MPI_SUCCESS && all_hybrid;
+	}
+out:
+	if (ret != MPI_SUCCESS || !all_usable) mpiext_persistent_xpmem_finalize();
+	const char *verbose = getenv("PRISM_VERBOSE");
+	if (verbose && strcmp(verbose, "1") == 0)
+		fprintf(stderr, "PRISM IB rank %d: local rendezvous uses %s\n",
+		        ctx.my_world_rank, ctx.xpmem_hybrid ? "XPMEM hybrid" :
+		        ctx.xpmem_peers ? "XPMEM RTR" : "libfabric");
+	int free_ret = PMPI_Comm_free(&local);
+	return ret == MPI_SUCCESS ? free_ret : ret;
+}
+
+static bool mpiext_persistent_xpmem_span(size_t offset, size_t bytes,
+					size_t *span) {
+	if (offset >= ctx.page_size || bytes > SIZE_MAX - offset) return false;
+	size_t end = offset + bytes;
+	size_t padding = (ctx.page_size - end % ctx.page_size) % ctx.page_size;
+	if (end > SIZE_MAX - padding) return false;
+	*span = end + padding;
+	return true;
+}
+
+static int mpiext_persistent_xpmem_export(persistent_request_t *request) {
+	request->xpmem_local_signal = &ctx.xpmem_control[request->store_index];
+	atomic_store_explicit(&request->xpmem_local_signal->value, XPMEM_IDLE,
+	                      memory_order_relaxed);
+	if (ctx.xpmem_hybrid) {
+		atomic_store_explicit(&request->xpmem_local_signal->hybrid_ready, 0,
+		                      memory_order_relaxed);
+		atomic_store_explicit(&request->xpmem_local_signal->hybrid_completed, 0,
+		                      memory_order_relaxed);
+	}
+	bool send = request->op_type == PERSISTENT_SEND;
+	if ((send && !ctx.xpmem_hybrid) || !request->size) return PRISM_SUCCESS;
+	uintptr_t addr = (uintptr_t)request->data_buffer;
+	request->xpmem_data_offset = addr % ctx.page_size;
+	uintptr_t base = addr - request->xpmem_data_offset;
+	size_t span;
+	if (!mpiext_persistent_xpmem_span(request->xpmem_data_offset, request->size, &span) ||
+	    span > UINTPTR_MAX - base) return MPI_ERR_COUNT;
+	request->xpmem_data_id = xpmem_make((void *)base, span, XPMEM_PERMIT_MODE,
+	                                   (void *)(uintptr_t)0600);
+	if (request->xpmem_data_id != -1) return PRISM_SUCCESS;
+	OPT_PERSISTENT_ERR("XPMEM buffer export failed: %s", strerror(errno));
+	return MPI_ERR_OTHER;
+}
+#endif
 
 /* Independent of request storage: start with the same capacity and grow in
  * equally sized blocks if unmatched remote metadata exceeds that capacity. */
@@ -249,6 +447,11 @@ static void mpiext_persistent_cleanup_setup(void) {
 PERSISTENT_ALWAYS_INLINE static inline void
 mpiext_persistent_cleanup_request_ressources(persistent_request_t *req) {
 	mpiext_persistent_forget_setup(req);
+#ifdef PRISM_HAVE_XPMEM
+	mpiext_persistent_xpmem_detach(&req->xpmem_data);
+	if (req->xpmem_data_id != -1) xpmem_remove(req->xpmem_data_id);
+	if (req->data_buffer_mr) ctx.fabric_requests--;
+#endif
 	if (req->data_buffer_mr) fi_close(&req->data_buffer_mr->fid);
 	if (req->flag_buffer_mr) fi_close(&req->flag_buffer_mr->fid);
 	free(req->bounce_buffer);
@@ -327,7 +530,7 @@ static inline void cleanup_request_storage(void) {
 
 	request_element_mpool = NULL;
 
-	for (uint32_t i = 0; i < DEFAULT_REQUEST_STORE_SIZE; ++i) {
+	for (uint32_t i = 0; request_store && i < DEFAULT_REQUEST_STORE_SIZE; ++i) {
 		if (request_store[i].req_state == REQ_FREE) continue;
 
 		mpiext_persistent_cleanup_request_ressources(&request_store[i]);
@@ -440,6 +643,19 @@ static inline void mpiext_persistent_reset_request(
 	request->req_comm = MPI_COMM_NULL;
 	request->peer_rank = -1;
 	request->peer_addr = FI_ADDR_NOTAVAIL;
+	request->use_xpmem = false;
+#ifdef PRISM_HAVE_XPMEM
+	request->xpmem_local_signal = NULL;
+	request->xpmem_remote_signal = NULL;
+	request->xpmem_data_id = -1;
+	request->xpmem_data.address = NULL;
+	request->xpmem_remote_buffer = NULL;
+	request->xpmem_data_offset = 0;
+	request->xpmem_active = false;
+	request->hybrid_active = false;
+	request->hybrid_generation = 0;
+	request->hybrid_next = NULL;
+#endif
 	request->init_state = CHECK_FOR_REMOTE_INFO;
 	request->op_type = OP_INVALID;
 	request->error = PRISM_SUCCESS;
@@ -455,10 +671,31 @@ static inline void mpiext_persistent_reset_request(
 	request->buffered_consumed = 0;
 }
 
-static inline int mpiext_persistent_get_ep(int target_rank, fi_addr_t *address) {
-	*address = FI_ADDR_NOTAVAIL;
-	if (target_rank < 0 || target_rank >= ctx.n_peers) return MPI_ERR_RANK;
-	*address = ctx.peer_addr[target_rank];
+static int mpiext_persistent_world_peer(MPI_Comm comm, int rank, int *peer) {
+	if (comm == MPI_COMM_WORLD) {
+		if (rank < 0 || rank >= ctx.n_peers) return MPI_ERR_RANK;
+		*peer = rank;
+		return PRISM_SUCCESS;
+	}
+
+	int size, inter;
+	int ret = PMPI_Comm_test_inter(comm, &inter);
+	if (ret != MPI_SUCCESS) return ret;
+	if (inter) return MPI_ERR_COMM;
+	ret = PMPI_Comm_size(comm, &size);
+	if (ret != MPI_SUCCESS) return ret;
+	if (rank < 0 || rank >= size) return MPI_ERR_RANK;
+	MPI_Group group, world;
+	ret = PMPI_Comm_group(comm, &group);
+	if (ret != MPI_SUCCESS) return ret;
+	ret = PMPI_Comm_group(MPI_COMM_WORLD, &world);
+	if (ret == MPI_SUCCESS) {
+		ret = PMPI_Group_translate_ranks(group, 1, &rank, world, peer);
+		PMPI_Group_free(&world);
+	}
+	PMPI_Group_free(&group);
+	if (ret != MPI_SUCCESS) return ret;
+	if (*peer == MPI_UNDEFINED) return MPI_ERR_RANK;
 	return PRISM_SUCCESS;
 }
 
@@ -588,9 +825,17 @@ int PRISM_Init(void) {
 
 	ctx.my_world_rank = my_rank;
 	ret = init_request_storage();
-	if (ret != PRISM_SUCCESS) return ret;
-	ret = mpiext_persistent_grow_setup_pool();
-	if (ret != PRISM_SUCCESS) cleanup_request_storage();
+	if (ret == PRISM_SUCCESS) ret = mpiext_persistent_grow_setup_pool();
+	failed = ret != PRISM_SUCCESS;
+	PMPI_Allreduce(&failed, &any_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+	if (any_failed) {
+		PRISM_Finalize();
+		return MPI_ERR_NO_MEM;
+	}
+#ifdef PRISM_HAVE_XPMEM
+	ret = mpiext_persistent_xpmem_init();
+	if (ret != PRISM_SUCCESS) PRISM_Finalize();
+#endif
 	return ret;
 }
 
@@ -615,6 +860,9 @@ static inline int mpiext_persistent_register_memory(
 		OPT_PERSISTENT_ERR("Data MR alloc failed");
 		return MPI_ERR_OTHER;
 	}
+#ifdef PRISM_HAVE_XPMEM
+	ctx.fabric_requests++;
+#endif
 
 	ret = fi_mr_reg(ctx.domain, &request->flag_buffer, sizeof(int),
 			FI_WRITE | FI_REMOTE_WRITE, 0, 0, 0,
@@ -638,31 +886,51 @@ static inline int mpiext_persistent_register_memory(
 PERSISTENT_ALWAYS_INLINE static inline void mpiext_persistent_pack_rdma_info(
     persistent_request_t *request) {
 	uint64_t *packed = request->my_rdma_info_buffer;
-	packed[0] = (uint64_t)(request->bounce_buffer ? request->bounce_buffer
-						      : request->data_buffer);
-	packed[1] = fi_mr_key(request->data_buffer_mr);
-	packed[2] = (uint64_t)&request->flag_buffer;
-	packed[3] = fi_mr_key(request->flag_buffer_mr);
+#ifdef PRISM_HAVE_XPMEM
+	if (request->use_xpmem) {
+		packed[0] = request->xpmem_data_offset;
+		packed[1] = (uint64_t)request->xpmem_data_id;
+		packed[2] = packed[3] = 0;
+	} else
+#endif
+	{
+		packed[0] = (uint64_t)(request->bounce_buffer ? request->bounce_buffer
+		                                            : request->data_buffer);
+		packed[1] = fi_mr_key(request->data_buffer_mr);
+		packed[2] = (uint64_t)&request->flag_buffer;
+		packed[3] = fi_mr_key(request->flag_buffer_mr);
+	}
 	packed[4] = (uint64_t)request->store_index;
 	packed[5] = (uint64_t)request->op_type;
 	packed[6] = request->setup_sequence;
 	packed[7] = PERSISTENT_SETUP_MAGIC;
 	packed[8] = request->buffered;
 	packed[9] = request->size;
+	packed[10] = request->use_xpmem;
+#ifdef PRISM_HAVE_XPMEM
+	if (request->use_xpmem && ctx.xpmem_hybrid) packed[10] = 2;
+#endif
 }
 
 PERSISTENT_ALWAYS_INLINE static inline int mpiext_persistent_unpack_rdma_info(
     persistent_request_t *request, void *payload) {
 	uint64_t *packed = payload;
-	if (packed[8] != (uint64_t)request->buffered) {
-		OPT_PERSISTENT_ERR("Buffered mode must match on both peers");
+	uint64_t transport = request->use_xpmem;
+#ifdef PRISM_HAVE_XPMEM
+	if (request->use_xpmem && ctx.xpmem_hybrid) transport = 2;
+#endif
+	if (packed[8] != (uint64_t)request->buffered ||
+	    packed[10] != transport) {
+		OPT_PERSISTENT_ERR("Transport and protocol must match on both peers");
 		return request->error = MPI_ERR_ARG;
 	}
 	request->remote_size = packed[9];
-	if (request->buffered && (request->op_type == PERSISTENT_SEND
-				      ? request->size > request->remote_size
-				      : request->remote_size > request->size))
+	if ((request->buffered || request->use_xpmem) &&
+	    (request->op_type == PERSISTENT_SEND ? request->size > request->remote_size
+	                                         : request->remote_size > request->size))
 		return request->error = MPI_ERR_TRUNCATE;
+	if (packed[4] >= DEFAULT_REQUEST_STORE_SIZE)
+		return request->error = MPI_ERR_OTHER;
 	request->remote_data_addr = packed[0];
 	request->remote_data_mkey = packed[1];
 	request->remote_flag_addr = packed[2];
@@ -672,6 +940,9 @@ PERSISTENT_ALWAYS_INLINE static inline int mpiext_persistent_unpack_rdma_info(
 }
 
 static void mpiext_persistent_cleanup_module(void) {
+#ifdef PRISM_HAVE_XPMEM
+	mpiext_persistent_xpmem_finalize();
+#endif
 	if (ctx.ep) fi_close(&ctx.ep->fid);
 	if (ctx.av) {
 		fi_close(&ctx.av->fid);
@@ -701,7 +972,13 @@ int PRISM_Finalize(void) {
 
 static int mpiext_persistent_init_request(persistent_request_t *request) {
 	persistent_setup_stream_t *stream;
-	int ret = mpiext_persistent_register_memory(request);
+	int ret;
+#ifdef PRISM_HAVE_XPMEM
+	if (request->use_xpmem)
+		ret = mpiext_persistent_xpmem_export(request);
+	else
+#endif
+		ret = mpiext_persistent_register_memory(request);
 	if (ret != PRISM_SUCCESS) goto fail;
 	request->my_rdma_info_size = PERSISTENT_SETUP_WORDS * sizeof(uint64_t);
 
@@ -821,14 +1098,57 @@ PERSISTENT_ALWAYS_INLINE static inline int mpiext_persistent_progress(
 	return 0;
 }
 
+#ifdef PRISM_HAVE_XPMEM
+static void mpiext_persistent_progress_hybrid(void);
+#endif
+
 static inline int mpiext_persistent_progress_request(
     persistent_request_t *request) {
+#ifdef PRISM_HAVE_XPMEM
+	if (ctx.hybrid_pending) mpiext_persistent_progress_hybrid();
+#endif
 	struct fi_cq_data_entry cqe[MPIEXT_PERSISTENT_DEFAULT_COMP];
 	int ret =
 	    mpiext_persistent_progress(MPIEXT_PERSISTENT_DEFAULT_COMP, cqe);
 	return ret != PRISM_SUCCESS ? ret
 				   : mpiext_persistent_request_error(request);
 }
+
+#ifdef PRISM_HAVE_XPMEM
+static int mpiext_persistent_xpmem_wait_signal(persistent_request_t *request,
+					      int expected) {
+	unsigned spins = 0;
+	atomic_int *signal = &request->xpmem_local_signal->value;
+	for (;;) {
+		int value = atomic_load_explicit(signal, memory_order_acquire);
+		if (value == expected) {
+			atomic_store_explicit(signal, XPMEM_IDLE, memory_order_relaxed);
+			return PRISM_SUCCESS;
+		}
+		if (value == XPMEM_FAILED) return request->error = MPI_ERR_OTHER;
+		/* Local waits can hold up unrelated requests on a manual-progress
+		 * provider. Avoid polling the CQ in jobs with only XPMEM requests. */
+		if ((ctx.fabric_requests || ctx.hybrid_pending) && ++spins == 64) {
+			spins = 0;
+			if (ctx.fabric_requests) {
+				int ret = mpiext_persistent_progress_request(request);
+				if (ret != PRISM_SUCCESS) return ret;
+			} else {
+				mpiext_persistent_progress_hybrid();
+			}
+		}
+	}
+}
+
+static int mpiext_persistent_wait_xpmem(persistent_request_t *request) {
+	if (!request->xpmem_active) return MPI_ERR_REQUEST;
+	int ret = PRISM_SUCCESS;
+	if (request->op_type == PERSISTENT_RECV)
+		ret = mpiext_persistent_xpmem_wait_signal(request, XPMEM_COMPLETE);
+	request->xpmem_active = false;
+	return ret;
+}
+#endif
 
 PERSISTENT_ALWAYS_INLINE static inline int
 mpiext_persistent_start_data_transfer(persistent_request_t *request) {
@@ -1054,6 +1374,152 @@ static int mpiext_persistent_match_setup(persistent_request_t *request) {
 	}
 }
 
+#ifdef PRISM_HAVE_XPMEM
+static int mpiext_persistent_prepare_xpmem(persistent_request_t *request) {
+	if (request->init_state == READY) return PRISM_SUCCESS;
+	int ret = mpiext_persistent_match_setup(request);
+	if (ret != PRISM_SUCCESS) return ret;
+	request->xpmem_remote_signal += request->remote_store_index;
+	request->init_state = READY;
+	return PRISM_SUCCESS;
+}
+
+static bool mpiext_persistent_attach_xpmem_data(persistent_request_t *request) {
+	if (request->xpmem_remote_buffer) return true;
+	size_t offset = request->remote_data_addr;
+	size_t span;
+	if (!mpiext_persistent_xpmem_span(offset, request->remote_size, &span) ||
+	    !mpiext_persistent_xpmem_attach(&request->xpmem_data,
+	                                    (xpmem_segid_t)request->remote_data_mkey,
+	                                    span)) {
+		OPT_PERSISTENT_ERR("XPMEM peer buffer attach failed");
+		return false;
+	}
+	/* The driver requires a read-write permit for attachment. A pull
+	 * only needs read access to the attached pages. */
+	if (request->op_type == PERSISTENT_RECV &&
+	    mprotect(request->xpmem_data.address, span, PROT_READ) != 0) {
+		OPT_PERSISTENT_ERR("XPMEM source protection failed: %s", strerror(errno));
+		mpiext_persistent_xpmem_detach(&request->xpmem_data);
+		return false;
+	}
+	request->xpmem_remote_buffer = (char *)request->xpmem_data.address + offset;
+	return true;
+}
+
+static int mpiext_persistent_start_xpmem(persistent_request_t *request,
+					bool sync) {
+	if (request->xpmem_active) return MPI_ERR_REQUEST;
+	int ret = mpiext_persistent_prepare_xpmem(request);
+	if (ret != PRISM_SUCCESS) return ret;
+
+	if (request->op_type == PERSISTENT_RECV) {
+		if (sync)
+			atomic_store_explicit(&request->xpmem_remote_signal->value,
+			                      XPMEM_READY, memory_order_release);
+	} else {
+		if (sync) {
+			ret = mpiext_persistent_xpmem_wait_signal(request, XPMEM_READY);
+			if (ret != PRISM_SUCCESS) return ret;
+		}
+		if (request->size) {
+			if (!mpiext_persistent_attach_xpmem_data(request)) {
+				atomic_store_explicit(&request->xpmem_remote_signal->value,
+				                      XPMEM_FAILED, memory_order_release);
+				return request->error = MPI_ERR_OTHER;
+			}
+			memcpy(request->xpmem_remote_buffer, request->data_buffer, request->size);
+		}
+		atomic_store_explicit(&request->xpmem_remote_signal->value,
+		                      XPMEM_COMPLETE, memory_order_release);
+	}
+	request->xpmem_active = true;
+	return PRISM_SUCCESS;
+}
+
+static inline atomic_ullong *mpiext_persistent_hybrid_ready(
+    persistent_request_t *request) {
+	prism_xpmem_signal_t *receiver = request->op_type == PERSISTENT_SEND
+	    ? request->xpmem_remote_signal : request->xpmem_local_signal;
+	return &receiver->hybrid_ready;
+}
+
+static int mpiext_persistent_start_hybrid(persistent_request_t *request) {
+	if (request->xpmem_active ||
+	    request->hybrid_generation > ULLONG_MAX - HYBRID_NEXT)
+		return MPI_ERR_REQUEST;
+	int ret = mpiext_persistent_prepare_xpmem(request);
+	if (ret != PRISM_SUCCESS) return ret;
+	unsigned long long bit = request->op_type == PERSISTENT_SEND
+	    ? HYBRID_SEND_READY : HYBRID_RECV_READY;
+	unsigned long long previous = atomic_fetch_or_explicit(
+	    mpiext_persistent_hybrid_ready(request), bit, memory_order_acq_rel);
+	if (previous == request->hybrid_generation) {
+		request->hybrid_next = ctx.hybrid_pending;
+		ctx.hybrid_pending = request;
+	}
+	request->xpmem_active = true;
+	request->hybrid_active = true;
+	return PRISM_SUCCESS;
+}
+
+static void mpiext_persistent_progress_hybrid(void) {
+	persistent_request_t **link = &ctx.hybrid_pending;
+	while (*link) {
+		persistent_request_t *request = *link;
+		atomic_ullong *ready = mpiext_persistent_hybrid_ready(request);
+		unsigned long long expected = request->hybrid_generation | HYBRID_BOTH_READY;
+		if (atomic_load_explicit(ready, memory_order_acquire) != expected) {
+			link = &request->hybrid_next;
+			continue;
+		}
+		*link = request->hybrid_next;
+		request->hybrid_next = NULL;
+
+		bool send = request->op_type == PERSISTENT_SEND;
+		size_t bytes = send ? request->size : request->remote_size;
+		unsigned long long completion = request->hybrid_generation + HYBRID_NEXT;
+		if (bytes) {
+			if (!mpiext_persistent_attach_xpmem_data(request))
+				completion = ULLONG_MAX;
+			else if (send)
+				memcpy(request->xpmem_remote_buffer, request->data_buffer, bytes);
+			else
+				memcpy(request->data_buffer, request->xpmem_remote_buffer, bytes);
+		}
+
+		/* Reset election before either peer can post the next generation.
+		 * Each waiter uses its own slot even if its peer frees the request. */
+		atomic_store_explicit(ready, completion, memory_order_relaxed);
+		atomic_store_explicit(&request->xpmem_local_signal->hybrid_completed,
+		                      completion, memory_order_release);
+		atomic_store_explicit(&request->xpmem_remote_signal->hybrid_completed,
+		                      completion, memory_order_release);
+	}
+}
+
+static int mpiext_persistent_wait_hybrid(persistent_request_t *request) {
+	atomic_ullong *completed = &request->xpmem_local_signal->hybrid_completed;
+	unsigned long long generation;
+	unsigned spins = 0;
+	int ret = PRISM_SUCCESS;
+	while ((generation = atomic_load_explicit(completed, memory_order_acquire)) ==
+	       request->hybrid_generation) {
+		if (ctx.hybrid_pending) mpiext_persistent_progress_hybrid();
+		if (ctx.fabric_requests && ++spins == 64) {
+			spins = 0;
+			ret = mpiext_persistent_progress_request(request);
+			if (ret != PRISM_SUCCESS) return ret;
+		}
+	}
+	request->hybrid_active = false;
+	request->xpmem_active = false;
+	if (generation == ULLONG_MAX) return request->error = MPI_ERR_OTHER;
+	request->hybrid_generation = generation;
+	return PRISM_SUCCESS;
+}
+#endif
+
 PERSISTENT_ALWAYS_INLINE static inline int
 mpiext_persistent_finialize_init_first_no_sync(persistent_request_t *request) {
 	int ret = mpiext_persistent_match_setup(request);
@@ -1115,7 +1581,7 @@ static int mpiext_persistent_message_size(int count, MPI_Datatype datatype,
  * Buffered requests subsequently use the ordinary Start/Wait entry points. */
 static int mpiext_persistent_init_buffered(void *buffer, int count,
 					   MPI_Datatype datatype, int peer,
-					   int tag, MPI_Comm comm,
+					   int tag, MPI_Comm comm, int world_peer,
 					   mpiext_persistent_op_type_t op,
 					   PRISM_Request *result) {
 	if (result == NULL) return MPI_ERR_ARG;
@@ -1143,11 +1609,7 @@ static int mpiext_persistent_init_buffered(void *buffer, int count,
 
 	persistent_request_t *request = get_persistent_request();
 	if (request == NULL) return MPI_ERR_NO_MEM;
-	ret = mpiext_persistent_get_ep(peer, &request->peer_addr);
-	if (ret != PRISM_SUCCESS) {
-		put_persistent_request(request->store_index);
-		return ret;
-	}
+	request->peer_addr = ctx.peer_addr[world_peer];
 	request->req_comm = comm;
 	request->peer_rank = peer;
 	request->tag = tag;
@@ -1158,6 +1620,17 @@ static int mpiext_persistent_init_buffered(void *buffer, int count,
 	ret = mpiext_persistent_init_request(request);
 	if (ret == PRISM_SUCCESS) *result = (PRISM_Request)request;
 	return ret;
+}
+
+static void mpiext_persistent_set_rendezvous_peer(persistent_request_t *request,
+						 int world_peer) {
+	request->peer_addr = ctx.peer_addr[world_peer];
+#ifdef PRISM_HAVE_XPMEM
+	if (ctx.xpmem_peers) {
+		request->xpmem_remote_signal = ctx.xpmem_peers[world_peer].address;
+		request->use_xpmem = request->xpmem_remote_signal != NULL;
+	}
+#endif
 }
 
 int PRISM_Psend_init(const void *buffer, int count, MPI_Datatype datatype,
@@ -1173,19 +1646,18 @@ int PRISM_Psend_init(const void *buffer, int count, MPI_Datatype datatype,
 	if (ret != MPI_SUCCESS) return ret;
 	/* Choose before registering memory or advertising the receive target.
 	 * Paired automatic requests must specify equal byte counts. */
+	int world_peer;
+	ret = mpiext_persistent_world_peer(communicator, dst, &world_peer);
+	if (ret != PRISM_SUCCESS) return ret;
 	if (mpiext_persistent_use_eager(bytes))
 		return mpiext_persistent_init_buffered(
 		    (void *)buffer, count, datatype, dst, tag, communicator,
-		    PERSISTENT_SEND, request);
+		    world_peer, PERSISTENT_SEND, request);
 	persistent_request_t *req = get_persistent_request();
 
 	if (req == NULL) return MPI_ERR_NO_MEM;
 
-	ret = mpiext_persistent_get_ep(dst, &req->peer_addr);
-	if (ret != PRISM_SUCCESS) {
-		put_persistent_request(req->store_index);
-		return ret;
-	}
+	mpiext_persistent_set_rendezvous_peer(req, world_peer);
 
 	req->req_comm = communicator;
 	req->tag = tag;
@@ -1210,20 +1682,19 @@ int PRISM_Precv_init(void *buffer, int count, MPI_Datatype datatype, int src,
 	*request = NULL;
 	int ret = mpiext_persistent_message_size(count, datatype, &bytes);
 	if (ret != MPI_SUCCESS) return ret;
+	int world_peer;
+	ret = mpiext_persistent_world_peer(communicator, src, &world_peer);
+	if (ret != PRISM_SUCCESS) return ret;
 	if (mpiext_persistent_use_eager(bytes))
 		return mpiext_persistent_init_buffered(
 		    (void *)buffer, count, datatype, src, tag, communicator,
-		    PERSISTENT_RECV, request);
+		    world_peer, PERSISTENT_RECV, request);
 
 	persistent_request_t *req = get_persistent_request();
 
 	if (req == NULL) return MPI_ERR_NO_MEM;
 
-	ret = mpiext_persistent_get_ep(src, &req->peer_addr);
-	if (ret != PRISM_SUCCESS) {
-		put_persistent_request(req->store_index);
-		return ret;
-	}
+	mpiext_persistent_set_rendezvous_peer(req, world_peer);
 
 	req->req_comm = communicator;
 	req->tag = tag;
@@ -1354,6 +1825,12 @@ static int mpiext_persistent_start_internal(persistent_request_t *request) {
 	int ret = mpiext_persistent_request_error(request);
 	if (PERSISTENT_UNLIKELY(ret != PRISM_SUCCESS)) return ret;
 	if (request->buffered) return mpiext_persistent_start_buffered(request);
+#ifdef PRISM_HAVE_XPMEM
+	if (request->use_xpmem) {
+		if (ctx.xpmem_hybrid) return mpiext_persistent_start_hybrid(request);
+		return mpiext_persistent_start_xpmem(request, true);
+	}
+#endif
 	if (request->op_type == PERSISTENT_SEND)
 		return mpiext_persistent_start_send_internal(request);
 	else
@@ -1365,6 +1842,9 @@ static int mpiext_persistent_start_internal_no_sync(
 	int ret = mpiext_persistent_request_error(request);
 	if (PERSISTENT_UNLIKELY(ret != PRISM_SUCCESS)) return ret;
 	if (request->buffered) return mpiext_persistent_start_buffered(request);
+#ifdef PRISM_HAVE_XPMEM
+	if (request->use_xpmem) return mpiext_persistent_start_xpmem(request, false);
+#endif
 	if (request->op_type == PERSISTENT_SEND)
 		return mpiext_persistent_start_send_internal_no_sync(request);
 	else
@@ -1390,8 +1870,12 @@ int PRISM_Startall_no_sync(int count, PRISM_Request request_array[]) {
 }
 
 int PRISM_Start(PRISM_Request *request) {
-	return mpiext_persistent_start_internal(
+	int ret = mpiext_persistent_start_internal(
 	    (persistent_request_t *)*request);
+#ifdef PRISM_HAVE_XPMEM
+	if (ctx.hybrid_pending) mpiext_persistent_progress_hybrid();
+#endif
+	return ret;
 }
 
 int PRISM_Startall(int count, PRISM_Request request_array[]) {
@@ -1406,13 +1890,23 @@ int PRISM_Startall(int count, PRISM_Request request_array[]) {
 			return ret;
 		}
 	}
+#ifdef PRISM_HAVE_XPMEM
+	if (ctx.hybrid_pending) mpiext_persistent_progress_hybrid();
+#endif
 	return PRISM_SUCCESS;
 }
 
 static int mpiext_persistent_wait_internal(persistent_request_t *request) {
+#ifdef PRISM_HAVE_XPMEM
+	if (ctx.hybrid_pending) mpiext_persistent_progress_hybrid();
+#endif
 	int ret = mpiext_persistent_request_error(request);
 	if (PERSISTENT_UNLIKELY(ret != PRISM_SUCCESS)) return ret;
 	if (request->buffered) return mpiext_persistent_wait_buffered(request);
+#ifdef PRISM_HAVE_XPMEM
+	if (request->hybrid_active) return mpiext_persistent_wait_hybrid(request);
+	if (request->use_xpmem) return mpiext_persistent_wait_xpmem(request);
+#endif
 	if (request->op_type == PERSISTENT_SEND)
 		return mpiext_persistent_finalize_send_core(request);
 	else
@@ -1445,6 +1939,10 @@ int PRISM_Prequest_free(PRISM_Request *request) {
 	if (request == NULL) return PRISM_SUCCESS;
 
 	persistent_request_t *req = (persistent_request_t *)*request;
+	if (req == NULL) return PRISM_SUCCESS;
+#ifdef PRISM_HAVE_XPMEM
+	if (req->xpmem_active) return MPI_ERR_REQUEST;
+#endif
 
 	if (req->buffered) {
 		if (req->buffered_active) return MPI_ERR_REQUEST;
